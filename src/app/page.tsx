@@ -7,12 +7,26 @@ import { Copilot } from "@/components/Copilot";
 import type { MetricsPayload } from "@/components/types";
 
 async function fetchMetrics(d: string): Promise<{ data: MetricsPayload } | { error: string }> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30000);
   try {
-    const r = await fetch(`/api/metrics?asOf=${d}`, { cache: "no-store" });
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? r.statusText);
+    const r = await fetch(`/api/metrics?asOf=${d}`, { cache: "no-store", signal: ctrl.signal });
+    if (!r.ok) {
+      const body = await r.text();
+      let msg = `HTTP ${r.status}`;
+      try {
+        msg = JSON.parse(body).error ?? msg;
+      } catch {
+        msg = `${msg}: ${body.slice(0, 200)}`;
+      }
+      throw new Error(msg);
+    }
     return { data: await r.json() };
   } catch (e) {
-    return { error: `Could not load metrics: ${(e as Error).message}. Check DATABASE_URL and that the database is seeded.` };
+    const msg = (e as Error).name === "AbortError" ? "the server took longer than 30 seconds" : (e as Error).message;
+    return { error: `Could not load metrics: ${msg}. Open /api/health to check the setup.` };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

@@ -4,7 +4,10 @@ import { computeFunnel, computeSnapshot, computeTrend } from "@/lib/metrics";
 import { evaluateRules } from "@/lib/rules";
 
 /** Everything the dashboard needs for one as-of date, from the same engine the copilot uses. */
+export const maxDuration = 60;
+
 export async function GET(req: NextRequest) {
+  const t0 = Date.now();
   let ds;
   try {
     ds = await getDataset();
@@ -15,7 +18,9 @@ export async function GET(req: NextRequest) {
   const q = req.nextUrl.searchParams.get("asOf");
   const asOf = q && /^\d{4}-\d{2}-\d{2}$/.test(q) ? q : ds.event.history_end;
   const snapshot = computeSnapshot(ds, asOf);
+  const loadMs = Date.now() - t0;
   return Response.json({
+    timing_ms: { load_and_compute: loadMs },
     as_of: asOf,
     data_version: ds.version,
     event: ds.event,
