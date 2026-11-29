@@ -22,8 +22,15 @@ export interface ModelTurn {
   calls: ToolCall[];
   raw: Content; // exact model content, kept for the next request (preserves thought signatures)
 }
+export type CopilotEvent =
+  | { type: "thinking"; model: string; step: number }
+  | { type: "model_done"; model: string; ms: number }
+  | { type: "notice"; text: string }
+  | { type: "tool"; name: string; args: Record<string, unknown> };
+
 export interface ChatModel {
   name: string;
+  onEvent?: (e: CopilotEvent) => void;
   generate(contents: Content[], system: string, opts: { allowTools: boolean }): Promise<ModelTurn>;
 }
 export interface TraceStep {
@@ -63,7 +70,11 @@ let resolvedModel: string | null = null; // remembered per server instance
 
 const isBusy = (e: unknown) => {
   const err = e as { status?: number; message?: string };
-  return err.status === 503 || err.status === 429 || /UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED/.test(String(err.message ?? e));
+  return (
+    err.status === 503 ||
+    err.status === 429 ||
+    /UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED|timed? ?out|timeout|aborted|AbortError/i.test(String(err.message ?? e))
+  );
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -73,7 +84,12 @@ const isNotFound = (e: unknown) => {
 };
 
 export function geminiModel(apiKey: string, preferred: string): ChatModel {
-  const ai = new GoogleGenAI({ apiKey, apiVersion: process.env.GEMINI_API_VERSION || "v1beta" });
+  // We retry ourselves (with model fallback); the SDK's own retries can wait ~60s per attempt.
+  const ai = new GoogleGenAI({
+    apiKey,
+    apiVersion: process.env.GEMINI_API_VERSION || "v1beta",
+    httpOptions: { timeout: 25000, retryOptions: { attempts: 1 } },
+  });
   const model: ChatModel = {
     name: resolvedModel ?? preferred,
     async generate(contents, system, { allowTools }) {
@@ -124,7 +140,8 @@ export function geminiModel(apiKey: string, preferred: string): ChatModel {
           console.warn(`Gemini model '${preferred}' not found; using '${model.name}'`);
           res = await call(model.name);
         } else if (isBusy(e)) {
-          // overloaded / rate-limited: one short retry, then try other models the key can use
+          // overloaded / rate-limited / timed out: one short retry, then try other models the key can use
+          model.onEvent?.({ type: "notice", text: `${model.name} is busy; retrying` });
           await sleep(1500);
           try {
             res = await call(model.name);
@@ -133,6 +150,7 @@ export function geminiModel(apiKey: string, preferred: string): ChatModel {
             const options = (await listUsableModels(ai)).filter((n) => n !== model.name).slice(0, 3);
             let lastErr: unknown = e2;
             for (const alt of options) {
+              model.onEvent?.({ type: "notice", text: `Trying ${alt}` });
               try {
                 res = await call(alt);
                 console.warn(`Gemini model '${model.name}' busy; answered with '${alt}'`);
@@ -176,8 +194,11 @@ export async function runCopilot(opts: {
   asOf: string;
   history: ChatMessage[];
   message: string;
+  onEvent?: (e: CopilotEvent) => void;
 }) {
   const { model, ds, asOf } = opts;
+  const emit = opts.onEvent ?? (() => {});
+  model.onEvent = emit;
   const system = systemPrompt(ds, asOf);
   const contents: Content[] = [
     ...opts.history.slice(-12).map((m) => ({
@@ -188,13 +209,18 @@ export async function runCopilot(opts: {
   ];
   const drafts: Draft[] = [];
   const trace: TraceStep[] = [];
+  const modelCalls: { model: string; ms: number }[] = [];
   let reply = "";
 
   const started = Date.now();
   for (let step = 0; step <= MAX_STEPS; step++) {
     // after ~40s stop calling tools and answer with what has been gathered
     const allowTools = step < MAX_STEPS && Date.now() - started < 40000;
+    emit({ type: "thinking", model: model.name, step });
+    const tm = Date.now();
     const turn = await model.generate(contents, system, { allowTools });
+    emit({ type: "model_done", model: model.name, ms: Date.now() - tm });
+    modelCalls.push({ model: model.name, ms: Date.now() - tm });
     contents.push(turn.raw);
     if (!turn.calls.length || !allowTools) {
       reply = turn.text.trim();
@@ -202,6 +228,7 @@ export async function runCopilot(opts: {
     }
     const responses: Part[] = [];
     for (const call of turn.calls) {
+      emit({ type: "tool", name: call.name, args: call.args });
       const t0 = Date.now();
       let result: unknown;
       try {
@@ -223,5 +250,14 @@ export async function runCopilot(opts: {
   }
 
   if (!reply) reply = "I couldn't produce an answer from the tool results. Please rephrase or narrow the question.";
-  return { reply, trace, drafts, model: model.name, data_version: ds.version, as_of: asOf };
+  return {
+    reply,
+    trace,
+    drafts,
+    model: model.name,
+    model_calls: modelCalls,
+    total_ms: Date.now() - started,
+    data_version: ds.version,
+    as_of: asOf,
+  };
 }

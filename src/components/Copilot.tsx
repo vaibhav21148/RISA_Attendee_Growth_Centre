@@ -40,6 +40,23 @@ function sessionId() {
   }
 }
 
+const TOOL_LABEL: Record<string, string> = {
+  get_overview: "targets and totals",
+  get_campaign_performance: "campaign performance",
+  get_funnel: "the funnel",
+  get_trend: "the trend",
+  evaluate_rules: "scale / change / stop rules",
+  simulate_budget_shift: "a budget what-if",
+  aggregate_records: "raw records",
+  calculate: "a calculation",
+  get_data_dictionary: "what data exists",
+  list_tasks: "tasks",
+  get_recent_changes: "recent changes",
+  propose_task: "a task draft",
+  propose_task_update: "a task change draft",
+  propose_campaign_change: "a campaign change draft",
+};
+
 const KIND_LABEL: Record<string, string> = {
   create_task: "Create task",
   update_task: "Update task",
@@ -58,6 +75,8 @@ export function Copilot({
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<string[]>([]);
+  const [elapsed, setElapsed] = useState(0);
   const sidRef = useRef<string | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -89,45 +108,65 @@ export function Copilot({
     setInput("");
     setMsgs((m) => [...m, { role: "user", content: message, as_of: asOf }]);
     setBusy(true);
+    setProgress([]);
+    const started = Date.now();
+    setElapsed(0);
+    const tick = setInterval(() => setElapsed(Math.round((Date.now() - started) / 1000)), 1000);
+    const fail = (content: string) => setMsgs((m) => [...m, { role: "assistant", content, error: true }]);
     try {
       const r = await fetch("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ message, asOf, sessionId: (sidRef.current ??= sessionId()) }),
       });
-      const body = await r.text();
-      let j: Record<string, unknown>;
-      try {
-        j = JSON.parse(body);
-      } catch {
-        j = {
-          error:
-            r.status === 504 || /TIMEOUT/i.test(body)
-              ? "The answer took too long and the server stopped it. Ask a narrower question, or try again."
-              : `Server error ${r.status}.`,
-          detail: body.slice(0, 200),
-        };
+      if (!r.ok || !r.body) {
+        // validation errors come back as plain JSON
+        const body = await r.text();
+        let err = `Server error ${r.status}.`;
+        try {
+          err = JSON.parse(body).error ?? err;
+        } catch {
+          if (r.status === 504 || /TIMEOUT/i.test(body)) err = "The answer took too long and the server stopped it. Try again or ask a narrower question.";
+        }
+        fail(err);
+        return;
       }
-      if (!r.ok || j.error) {
-        setMsgs((m) => [...m, { role: "assistant", content: `${j.error ?? "Request failed."}${j.detail ? `\n\n\`${j.detail}\`` : ""}`, error: true }]);
-      } else {
-        setMsgs((m) => [
-          ...m,
-          {
-            id: j.message_id as number,
-            role: "assistant",
-            content: j.reply as string,
-            as_of: j.as_of as string,
-            trace: j.trace as TraceStep[],
-            drafts: j.drafts as Draft[],
-            draft_status: {},
-          },
-        ]);
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let finished = false;
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const ev = JSON.parse(line);
+          if (ev.type === "thinking") setProgress((p) => [...p, ev.step === 0 ? `Reading your question (${ev.model})` : `Reviewing results (${ev.model})`]);
+          else if (ev.type === "tool") setProgress((p) => [...p, `Looking up ${TOOL_LABEL[ev.name] ?? ev.name}`]);
+          else if (ev.type === "notice") setProgress((p) => [...p, ev.text]);
+          else if (ev.type === "error") {
+            finished = true;
+            fail(`${ev.error}${ev.detail ? `\n\n\`${ev.detail}\`` : ""}`);
+          } else if (ev.type === "done") {
+            finished = true;
+            setMsgs((m) => [
+              ...m,
+              { id: ev.message_id, role: "assistant", content: ev.reply, as_of: ev.as_of, trace: ev.trace, drafts: ev.drafts, draft_status: {} },
+            ]);
+          }
+        }
       }
+      if (!finished) fail("The server stopped before the answer was finished (time limit). Try again or ask a narrower question.");
     } catch (e) {
-      setMsgs((m) => [...m, { role: "assistant", content: `Could not reach the server (${(e as Error).message}). Check your connection and resend.`, error: true }]);
+      fail(`Could not reach the server (${(e as Error).message}). Check your connection and resend.`);
     } finally {
+      clearInterval(tick);
       setBusy(false);
+      setProgress([]);
     }
   }
 
@@ -243,7 +282,18 @@ export function Copilot({
             </div>
           ),
         )}
-        {busy && <div className="text-[13px] text-ink-faint">Checking the data…</div>}
+        {busy && (
+          <div className="text-[13px] text-ink-faint">
+            <div>Working… {elapsed}s</div>
+            <ol className="mt-1 space-y-0.5 border-l border-line pl-3 text-[12px]">
+              {progress.map((p, k) => (
+                <li key={k} className={k === progress.length - 1 ? "text-ink-soft" : ""}>
+                  {p}
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
       </div>
 
       <form

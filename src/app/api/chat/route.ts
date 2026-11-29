@@ -36,28 +36,43 @@ export async function POST(req: NextRequest) {
     select role, content from chat_messages where session_id = ${sessionId} order by id desc limit 12`;
   const history = past.length ? [...past].reverse() : (body.history ?? []);
 
-  try {
-    const model = geminiModel(key, process.env.GEMINI_MODEL || "gemini-flash-latest");
-    const out = await runCopilot({ model, ds, asOf, history, message });
-    await sql`insert into chat_messages (session_id, role, content, as_of) values (${sessionId}, 'user', ${message}, ${asOf})`;
-    const [saved] = await sql`
-      insert into chat_messages (session_id, role, content, as_of, trace, drafts)
-      values (${sessionId}, 'assistant', ${out.reply}, ${asOf}, ${sql.json(out.trace as never)}, ${sql.json(out.drafts as never)})
-      returning id`;
-    return Response.json({ ...out, message_id: saved.id });
-  } catch (e) {
-    const err = e as { status?: number; message?: string };
-    const msg = String(err.message ?? e);
-    const status = err.status ?? (/429|RESOURCE_EXHAUSTED/.test(msg) ? 429 : /503|UNAVAILABLE/.test(msg) ? 503 : /404|not found/i.test(msg) ? 404 : 500);
-    const hint =
-      status === 429
-        ? "Gemini free-tier rate limit reached. Wait a minute and retry."
-        : status === 503
-          ? "Gemini is overloaded right now (Google-side, temporary). The copilot already retried and tried other models. Wait a minute and resend."
-        : status === 404
-          ? `No usable Gemini model was found for this API key. Open /api/health?models=1 to see the models it can use, then set GEMINI_MODEL to one of them.`
-          : "The AI service returned an error.";
-    console.error("chat error", msg);
-    return Response.json({ error: hint, detail: msg.slice(0, 500) }, { status });
-  }
+  // Stream newline-delimited JSON: progress events while working, then "done" (or "error").
+  const encoder = new TextEncoder();
+  const preferred = process.env.GEMINI_MODEL || "gemini-flash-latest";
+  const stream = new ReadableStream({
+    async start(controller) {
+      const send = (obj: unknown) => controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
+      try {
+        const model = geminiModel(key, preferred);
+        const out = await runCopilot({ model, ds, asOf, history, message, onEvent: send });
+        await sql`insert into chat_messages (session_id, role, content, as_of) values (${sessionId}, 'user', ${message}, ${asOf})`;
+        const [saved] = await sql`
+          insert into chat_messages (session_id, role, content, as_of, trace, drafts)
+          values (${sessionId}, 'assistant', ${out.reply}, ${asOf}, ${sql.json(out.trace as never)}, ${sql.json(out.drafts as never)})
+          returning id`;
+        console.log(`copilot ok: ${out.model}, ${out.total_ms} ms, model calls ${JSON.stringify(out.model_calls)}`);
+        send({ type: "done", ...out, message_id: saved.id });
+      } catch (e) {
+        const err = e as { status?: number; message?: string };
+        const msg = String(err.message ?? e);
+        const status =
+          err.status ?? (/429|RESOURCE_EXHAUSTED/.test(msg) ? 429 : /503|UNAVAILABLE|timed? ?out|timeout|abort/i.test(msg) ? 503 : /404|not found/i.test(msg) ? 404 : 500);
+        const hint =
+          status === 429
+            ? "Gemini free-tier rate limit reached. Wait a minute and retry."
+            : status === 503
+              ? "Gemini is overloaded or not responding right now (Google-side, temporary). The copilot already retried and tried other models. Wait a minute and resend."
+              : status === 404
+                ? "No usable Gemini model was found for this API key. Open /api/health?models=1 to see the models it can use, then set GEMINI_MODEL to one of them."
+                : "The AI service returned an error.";
+        console.error("chat error", msg);
+        send({ type: "error", error: hint, detail: msg.slice(0, 500) });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+  return new Response(stream, {
+    headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" },
+  });
 }
