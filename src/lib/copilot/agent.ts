@@ -61,6 +61,12 @@ export async function listUsableModels(ai: GoogleGenAI): Promise<string[]> {
 
 let resolvedModel: string | null = null; // remembered per server instance
 
+const isBusy = (e: unknown) => {
+  const err = e as { status?: number; message?: string };
+  return err.status === 503 || err.status === 429 || /UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED/.test(String(err.message ?? e));
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 const isNotFound = (e: unknown) => {
   const err = e as { status?: number; message?: string };
   return err.status === 404 || /NOT_FOUND|is not found/.test(String(err.message ?? e));
@@ -109,14 +115,37 @@ export function geminiModel(apiKey: string, preferred: string): ChatModel {
       try {
         res = await call(model.name);
       } catch (e) {
-        if (!isNotFound(e)) throw e;
-        // configured model unavailable for this key: pick the best one the key can use
-        const options = (await listUsableModels(ai)).filter((n) => n !== model.name);
-        if (!options.length) throw e;
-        resolvedModel = options[0];
-        model.name = options[0];
-        console.warn(`Gemini model '${preferred}' not found; using '${model.name}'`);
-        res = await call(model.name);
+        if (isNotFound(e)) {
+          // configured model unavailable for this key: pick the best one the key can use
+          const options = (await listUsableModels(ai)).filter((n) => n !== model.name);
+          if (!options.length) throw e;
+          resolvedModel = options[0];
+          model.name = options[0];
+          console.warn(`Gemini model '${preferred}' not found; using '${model.name}'`);
+          res = await call(model.name);
+        } else if (isBusy(e)) {
+          // overloaded / rate-limited: one short retry, then try other models the key can use
+          await sleep(1500);
+          try {
+            res = await call(model.name);
+          } catch (e2) {
+            if (!isBusy(e2) && !isNotFound(e2)) throw e2;
+            const options = (await listUsableModels(ai)).filter((n) => n !== model.name).slice(0, 3);
+            let lastErr: unknown = e2;
+            for (const alt of options) {
+              try {
+                res = await call(alt);
+                console.warn(`Gemini model '${model.name}' busy; answered with '${alt}'`);
+                model.name = alt;
+                break;
+              } catch (e3) {
+                lastErr = e3;
+                if (!isBusy(e3) && !isNotFound(e3)) throw e3;
+              }
+            }
+            if (!res) throw lastErr;
+          }
+        } else throw e;
       }
       const raw: Content = res.candidates?.[0]?.content ?? { role: "model", parts: [{ text: res.text ?? "" }] };
       const calls = (res.functionCalls ?? []).map((c) => ({

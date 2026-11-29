@@ -48,10 +48,12 @@ export async function POST(req: NextRequest) {
   } catch (e) {
     const err = e as { status?: number; message?: string };
     const msg = String(err.message ?? e);
-    const status = err.status ?? (/429|RESOURCE_EXHAUSTED/.test(msg) ? 429 : /404|not found/i.test(msg) ? 404 : 500);
+    const status = err.status ?? (/429|RESOURCE_EXHAUSTED/.test(msg) ? 429 : /503|UNAVAILABLE/.test(msg) ? 503 : /404|not found/i.test(msg) ? 404 : 500);
     const hint =
       status === 429
         ? "Gemini free-tier rate limit reached. Wait a minute and retry."
+        : status === 503
+          ? "Gemini is overloaded right now (Google-side, temporary). The copilot already retried and tried other models. Wait a minute and resend."
         : status === 404
           ? `No usable Gemini model was found for this API key. Open /api/health?models=1 to see the models it can use, then set GEMINI_MODEL to one of them.`
           : "The AI service returned an error.";
