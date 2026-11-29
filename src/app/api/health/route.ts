@@ -5,6 +5,9 @@ import { sql } from "@/lib/db";
 import { DATASET_QUERIES, withTimeout } from "@/lib/dataset";
 import { GoogleGenAI } from "@google/genai";
 import { listUsableModels } from "@/lib/copilot/agent";
+import { toolDeclarations } from "@/lib/copilot/tools";
+import { systemPrompt } from "@/lib/copilot/prompt";
+import { getDataset } from "@/lib/dataset";
 
 /** Setup diagnostics. Always 200; never returns secret values. */
 export const maxDuration = 60;
@@ -74,6 +77,50 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  // ?gemini=1: measure how fast models answer for this key, with a tiny prompt and with the full copilot setup
+  let gemini_speed: unknown = undefined;
+  if (req.nextUrl.searchParams.get("gemini") === "1" && process.env.GEMINI_API_KEY) {
+    const ai = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      apiVersion: process.env.GEMINI_API_VERSION || "v1beta",
+      httpOptions: { retryOptions: { attempts: 1 }, ...(process.env.GEMINI_BASE_URL ? { baseUrl: process.env.GEMINI_BASE_URL } : {}) },
+    });
+    try {
+      const usable = await withTimeout(listUsableModels(ai), 15000, "Listing models");
+      const pick = [process.env.GEMINI_MODEL, ...usable].filter((m, i, a): m is string => !!m && a.indexOf(m) === i).slice(0, 3);
+      const ds = await getDataset();
+      const sys = systemPrompt(ds, ds.event.history_end);
+      const time = async (label: string, fn: (signal: AbortSignal) => Promise<unknown>) => {
+        const t0 = Date.now();
+        try {
+          await fn(AbortSignal.timeout(25000));
+          return `${label}: ok in ${Date.now() - t0} ms`;
+        } catch (e) {
+          return `${label}: FAILED after ${Date.now() - t0} ms: ${String((e as Error).message).slice(0, 160)}`;
+        }
+      };
+      gemini_speed = Object.fromEntries(
+        await Promise.all(
+          pick.map(async (m) => [
+            m,
+            await Promise.all([
+              time("tiny prompt", (signal) => ai.models.generateContent({ model: m, contents: "Reply with OK", config: { abortSignal: signal } })),
+              time("full copilot setup", (signal) =>
+                ai.models.generateContent({
+                  model: m,
+                  contents: "Reply with OK. Do not call any tool.",
+                  config: { abortSignal: signal, systemInstruction: sys, tools: [{ functionDeclarations: toolDeclarations }] },
+                }),
+              ),
+            ]),
+          ]),
+        ),
+      );
+    } catch (e) {
+      gemini_speed = { error: (e as Error).message.slice(0, 300) };
+    }
+  }
+
   const dir = path.join(process.cwd(), "data", "raw");
   const files = existsSync(dir) ? readdirSync(dir) : [];
   return Response.json({
@@ -87,6 +134,7 @@ export async function GET(req: NextRequest) {
     database: db,
     dataset_queries: queries,
     gemini,
+    gemini_speed,
     data_files: { dir_exists: existsSync(dir), count: files.length, schema_sql: existsSync(path.join(process.cwd(), "db", "schema.sql")) },
   });
 }

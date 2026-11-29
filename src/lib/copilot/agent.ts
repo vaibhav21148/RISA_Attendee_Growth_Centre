@@ -66,24 +66,41 @@ export async function listUsableModels(ai: GoogleGenAI): Promise<string[]> {
   return names.sort((a, b) => score(b) - score(a));
 }
 
-// ---- model selection: remember models that hang or are missing, per server instance ----
-const avoidUntil = new Map<string, number>(); // model -> time until which we skip it
-let preferredWorking: { name: string; until: number } | null = null; // last model that answered
+// ---- model selection ----------------------------------------------------------------
+// Per server instance we remember models that recently failed (skip them for 5 minutes)
+// and the model that last answered (start with it).
+const avoidUntil = new Map<string, number>();
+let preferredWorking: { name: string; until: number } | null = null;
 let usableCache: { names: string[]; at: number } | null = null;
 
-const isBusy = (e: unknown) => {
-  const err = e as { status?: number; message?: string };
-  return (
-    [429, 500, 502, 503, 504].includes(err.status ?? 0) ||
-    /UNAVAILABLE|DEADLINE_EXCEEDED|Deadline expired|INTERNAL|high demand|overloaded|RESOURCE_EXHAUSTED|timed? ?out|timeout|aborted|AbortError/i.test(
-      String(err.message ?? e),
-    )
-  );
-};
-const isNotFound = (e: unknown) => {
-  const err = e as { status?: number; message?: string };
-  return err.status === 404 || /NOT_FOUND|is not found/.test(String(err.message ?? e));
-};
+/** Tests only: forget remembered model health. */
+export function resetModelState() {
+  avoidUntil.clear();
+  preferredWorking = null;
+  usableCache = null;
+}
+
+const errText = (e: unknown) => String((e as { message?: string })?.message ?? e);
+const errStatus = (e: unknown) => Number((e as { status?: number })?.status ?? 0);
+
+/** Overloaded, rate-limited, timed out or a Google-side server error: try another model. */
+export const isBusy = (e: unknown) =>
+  [429, 500, 502, 503, 504].includes(errStatus(e)) ||
+  /UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|"code":\s*50[0234]/.test(errText(e)) ||
+  /deadline expired|high demand|overloaded|timed out|timeout|aborted|AbortError|fetch failed|ECONNRESET|socket hang up/i.test(errText(e));
+export const isNotFound = (e: unknown) => errStatus(e) === 404 || /NOT_FOUND|is not found/.test(errText(e));
+
+/** Wrap an SDK error with the model name (SDK errors have read-only messages). */
+class ModelError extends Error {
+  status: number;
+  constructor(
+    public model: string,
+    public cause: unknown,
+  ) {
+    super(`[${model}] ${errText(cause)}`);
+    this.status = errStatus(cause);
+  }
+}
 
 export class OutOfTimeError extends Error {
   constructor() {
@@ -91,13 +108,16 @@ export class OutOfTimeError extends Error {
   }
 }
 
+const HEDGE_AFTER_MS = Number(process.env.COPILOT_HEDGE_MS || 8000); // start a parallel model after this
+const MAX_PARALLEL = 3;
+
 export function geminiModel(apiKey: string, preferred: string): ChatModel {
-  // We retry ourselves (with model fallback); the SDK's own retries can wait ~60s per attempt.
+  // We handle retries ourselves; the SDK's built-in retries can wait ~60s per attempt.
   const ai = new GoogleGenAI({
     apiKey,
     apiVersion: process.env.GEMINI_API_VERSION || "v1beta",
     httpOptions: {
-      timeout: 25000,
+      timeout: 45000,
       retryOptions: { attempts: 1 },
       ...(process.env.GEMINI_BASE_URL ? { baseUrl: process.env.GEMINI_BASE_URL } : {}), // local mock for tests
     },
@@ -107,97 +127,124 @@ export function geminiModel(apiKey: string, preferred: string): ChatModel {
     return usableCache.names;
   };
   const skip = (n: string) => (avoidUntil.get(n) ?? 0) > Date.now();
-  const start = preferredWorking && preferredWorking.until > Date.now() ? preferredWorking.name : preferred;
 
-  // keep "thinking" short: answers need several round trips and must fit the time limit
   const thinkingFor = (name: string): ThinkingConfig | undefined =>
     /gemini-[3-9]/.test(name)
       ? { thinkingLevel: process.env.COPILOT_THINKING === "low" ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL }
       : /gemini-2\.5-flash/.test(name)
         ? { thinkingBudget: process.env.COPILOT_THINKING === "low" ? 512 : 0 }
         : undefined;
-  let useThinking = true;
+  const noThinking = new Set<string>(); // models that rejected the thinking setting
 
   const model: ChatModel = {
-    name: start,
+    name: preferredWorking && preferredWorking.until > Date.now() ? preferredWorking.name : preferred,
     async generate(contents, system, { allowTools, deadline }) {
-      const timeLeft = () => (deadline ? deadline - Date.now() - 1500 : 25000);
-      const request = (name: string, timeoutMs: number, thinking: boolean) =>
-        ai.models.generateContent({
-          model: name,
-          contents,
-          config: {
-            abortSignal: AbortSignal.timeout(timeoutMs),
-            systemInstruction: system,
-            temperature: 0.2,
-            tools: [{ functionDeclarations: toolDeclarations }],
-            toolConfig: {
-              functionCallingConfig: { mode: allowTools ? FunctionCallingConfigMode.AUTO : FunctionCallingConfigMode.NONE },
-            },
-            ...(thinking && thinkingFor(name) ? { thinkingConfig: thinkingFor(name) } : {}),
-          },
-        });
+      const end = (deadline ?? Date.now() + 45000) - 1500;
+      if (end - Date.now() < 3000) throw new OutOfTimeError();
 
-      // Try the current model, then up to 3 other usable models. A model that is slow
-      // (15s, no answer), overloaded or missing is skipped for 5 minutes.
-      const tried = new Set<string>();
-      let lastErr: unknown = null;
-      let candidate: string | undefined = model.name;
-      if (skip(candidate)) {
-        // known to be busy/missing recently: start with a healthy alternative if there is one
+      const request = async (name: string, signal: AbortSignal) => {
+        const go = (thinking: boolean) =>
+          ai.models.generateContent({
+            model: name,
+            contents,
+            config: {
+              abortSignal: signal,
+              systemInstruction: system,
+              temperature: 0.2,
+              tools: [{ functionDeclarations: toolDeclarations }],
+              toolConfig: {
+                functionCallingConfig: { mode: allowTools ? FunctionCallingConfigMode.AUTO : FunctionCallingConfigMode.NONE },
+              },
+              ...(thinking && thinkingFor(name) ? { thinkingConfig: thinkingFor(name) } : {}),
+            },
+          });
         try {
-          candidate = (await usable()).find((n) => !skip(n)) ?? candidate;
-        } catch {
-          /* keep the current model */
-        }
-      }
-      for (let attempt = 0; attempt < 4 && candidate; attempt++) {
-        tried.add(candidate);
-        const budget = Math.min(attempt === 0 ? 15000 : 20000, timeLeft());
-        if (budget < 4000) throw new OutOfTimeError();
-        if (candidate !== model.name) model.onEvent?.({ type: "notice", text: `Using ${candidate}` });
-        try {
-          let res;
-          try {
-            res = await request(candidate, budget, useThinking);
-          } catch (e) {
-            // a model that rejects the thinking setting: retry once without it
-            if (useThinking && /thinking/i.test(String((e as Error).message))) {
-              useThinking = false;
-              res = await request(candidate, Math.min(budget, timeLeft()), false);
-            } else throw e;
-          }
-          if (candidate !== model.name) console.warn(`Gemini '${model.name}' unavailable; answered with '${candidate}'`);
-          model.name = candidate;
-          preferredWorking = { name: candidate, until: Date.now() + 5 * 60_000 };
-          const raw: Content = res.candidates?.[0]?.content ?? { role: "model", parts: [{ text: res.text ?? "" }] };
-          const calls = (res.functionCalls ?? []).map((c) => ({
-            id: c.id,
-            name: c.name ?? "",
-            args: (c.args ?? {}) as Record<string, unknown>,
-          }));
-          const text = (raw.parts ?? [])
-            .filter((p) => p.text && !p.thought)
-            .map((p) => p.text)
-            .join("");
-          return { text, calls, raw: { role: "model", parts: raw.parts ?? [] } };
+          return await go(!noThinking.has(name));
         } catch (e) {
-          if (e instanceof Error && !e.message.startsWith("[")) e.message = `[${candidate}] ${e.message}`;
-          if (!isBusy(e) && !isNotFound(e)) throw e;
-          lastErr = e;
-          avoidUntil.set(candidate, Date.now() + 5 * 60_000);
-          if (preferredWorking?.name === candidate) preferredWorking = null;
-          model.onEvent?.({ type: "notice", text: `${candidate} ${isNotFound(e) ? "is not available" : "is busy or slow"}` });
-          let list: string[] = [];
-          try {
-            list = await usable();
-          } catch {
-            /* listing failed: no alternatives */
+          if (!noThinking.has(name) && /thinking/i.test(errText(e)) && !signal.aborted) {
+            noThinking.add(name);
+            return await go(false);
           }
-          candidate = list.find((n) => !tried.has(n) && !skip(n));
+          throw e;
         }
+      };
+
+      // Candidate order: current model (unless recently failed), then other usable models.
+      let others: string[] = [];
+      try {
+        others = await usable();
+      } catch {
+        /* listing failed: only the current model */
       }
-      throw lastErr ?? new Error("No Gemini model answered");
+      const order = [model.name, ...others].filter((n, i, a) => a.indexOf(n) === i);
+      const queue = [...order.filter((n) => !skip(n)), ...order.filter((n) => skip(n))];
+
+      // Hedged requests: start the first model; if it hasn't answered after HEDGE_AFTER_MS,
+      // or fails, start the next one in parallel. First successful answer wins.
+      return await new Promise<ModelTurn>((resolve, reject) => {
+        const controllers: AbortController[] = [];
+        const errors: unknown[] = [];
+        let running = 0;
+        let settled = false;
+        let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+        const overall = setTimeout(() => finish(null, new OutOfTimeError()), Math.max(0, end - Date.now()));
+
+        const finish = (turn: ModelTurn | null, err?: unknown) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(overall);
+          clearTimeout(hedgeTimer);
+          controllers.forEach((c) => c.abort());
+          if (turn) resolve(turn);
+          else reject(err);
+        };
+
+        const launch = () => {
+          if (settled || running >= MAX_PARALLEL) return;
+          const name = end - Date.now() >= 3000 ? queue.shift() : undefined;
+          if (!name) {
+            if (running === 0) finish(null, errors.at(-1) ?? new OutOfTimeError());
+            return;
+          }
+          if (name !== model.name || errors.length || controllers.length)
+            model.onEvent?.({ type: "notice", text: running > 0 ? `Also asking ${name}` : `Using ${name}` });
+          const ctrl = new AbortController();
+          controllers.push(ctrl);
+          running++;
+          clearTimeout(hedgeTimer);
+          hedgeTimer = setTimeout(launch, HEDGE_AFTER_MS);
+          request(name, ctrl.signal)
+            .then((res) => {
+              const raw: Content = res.candidates?.[0]?.content ?? { role: "model", parts: [{ text: res.text ?? "" }] };
+              const calls = (res.functionCalls ?? []).map((c) => ({
+                id: c.id,
+                name: c.name ?? "",
+                args: (c.args ?? {}) as Record<string, unknown>,
+              }));
+              const text = (raw.parts ?? [])
+                .filter((p) => p.text && !p.thought)
+                .map((p) => p.text)
+                .join("");
+              if (name !== model.name) console.warn(`copilot: '${model.name}' slow/unavailable, answered by '${name}'`);
+              model.name = name;
+              preferredWorking = { name, until: Date.now() + 5 * 60_000 };
+              avoidUntil.delete(name);
+              finish({ text, calls, raw: { role: "model", parts: raw.parts ?? [] } });
+            })
+            .catch((e) => {
+              running--;
+              if (settled || ctrl.signal.aborted) return;
+              const err = new ModelError(name, e);
+              if (!isBusy(e) && !isNotFound(e)) return finish(null, err); // a real error (e.g. bad request): stop
+              errors.push(err);
+              avoidUntil.set(name, Date.now() + 5 * 60_000);
+              if (preferredWorking?.name === name) preferredWorking = null;
+              model.onEvent?.({ type: "notice", text: `${name} ${isNotFound(e) ? "is not available" : "is busy"}` });
+              launch(); // replace the failed one straight away
+            });
+        };
+        launch();
+      });
     },
   };
   return model;
