@@ -41,10 +41,19 @@ RISA dataset (xlsx) ──► data/raw/*.csv ──► Postgres (source tables, 
 ## Setup
 
 1. `npm install`
-2. Create a Postgres database. Supabase's free tier works.
-3. Copy `.env.example` to `.env.local`, then fill in `DATABASE_URL` and `GEMINI_API_KEY` (free from Google AI Studio).
-4. `npm run seed` creates the schema and loads the original RISA data. Run it again at any time to reset.
+2. Create a Postgres database. Supabase's free tier works (see the Supabase section below).
+3. Copy `.env.example` to `.env.local`, then fill in `DATABASE_URL`, `GEMINI_API_KEY` and `ADMIN_TOKEN`.
+4. Load the data, either way:
+   - locally: `npm run seed`
+   - or on the deployed app, with nothing installed locally:
+     `curl -X POST https://<your-app>.vercel.app/api/admin/seed -H "x-admin-token: <ADMIN_TOKEN>"`
+
+   Both create the schema and load the original RISA dataset. Run either again to reset all data, tasks and chats.
 5. `npm run dev`, then open http://localhost:3000.
+
+### Supabase
+
+Create a project in the Mumbai region (`ap-south-1`). Open **Connect**, then **Connection string**, then **Transaction pooler** (port 6543), and use that URI as `DATABASE_URL`, with your database password in place of `[YOUR-PASSWORD]`. The direct connection is IPv6-only on the free tier, which is why the pooler is used.
 
 ## Tests
 

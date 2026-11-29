@@ -1,11 +1,17 @@
 import type { NextRequest } from "next/server";
-import { getDataset } from "@/lib/dataset";
+import { getDataset, NotSeededError } from "@/lib/dataset";
 import { computeFunnel, computeSnapshot, computeTrend } from "@/lib/metrics";
 import { evaluateRules } from "@/lib/rules";
 
 /** Everything the dashboard needs for one as-of date, from the same engine the copilot uses. */
 export async function GET(req: NextRequest) {
-  const ds = await getDataset();
+  let ds;
+  try {
+    ds = await getDataset();
+  } catch (e) {
+    if (e instanceof NotSeededError) return Response.json({ error: e.message }, { status: 503 });
+    return Response.json({ error: `Database error: ${(e as Error).message}` }, { status: 500 });
+  }
   const q = req.nextUrl.searchParams.get("asOf");
   const asOf = q && /^\d{4}-\d{2}-\d{2}$/.test(q) ? q : ds.event.history_end;
   const snapshot = computeSnapshot(ds, asOf);

@@ -1,7 +1,10 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  // the seed route reads the original dataset and schema from disk at runtime
+  outputFileTracingIncludes: {
+    "/api/admin/seed": ["./data/raw/**", "./db/**"],
+  },
   cacheComponents: true,
   partialPrefetching: true,
   turbopack: {

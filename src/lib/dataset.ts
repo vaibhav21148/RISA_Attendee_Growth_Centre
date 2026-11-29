@@ -153,11 +153,25 @@ export interface Dataset {
 
 const ms = (d: Date | string | null) => (d === null ? NaN : new Date(d).getTime());
 
+export class NotSeededError extends Error {
+  constructor() {
+    super("The database is empty. Load the RISA dataset first (README: Load the data).");
+  }
+}
+
 let cache: Dataset | null = null;
 let loading: Promise<Dataset> | null = null;
 
 export async function getDataset(): Promise<Dataset> {
-  const [{ value: version }] = await sql<{ value: string }[]>`select value from meta where key = 'data_version'`;
+  let rows: { value: string }[];
+  try {
+    rows = await sql<{ value: string }[]>`select value from meta where key = 'data_version'`;
+  } catch (e) {
+    if (/relation "meta" does not exist/.test((e as Error).message)) throw new NotSeededError();
+    throw e;
+  }
+  if (!rows.length) throw new NotSeededError();
+  const version = rows[0].value;
   if (cache && cache.version === version) return cache;
   if (!loading) {
     loading = loadDataset(version).finally(() => {
