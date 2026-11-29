@@ -10,6 +10,8 @@ export const sql =
     prepare: false,
     max: 5,
     idle_timeout: 20,
+    connect_timeout: 10,
+    fetch_types: false, // skip the pg_type lookup on every new connection (no array columns used)
     types: {
       // return numeric as JS number (all our numerics are small)
       numeric: {

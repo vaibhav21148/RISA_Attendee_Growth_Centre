@@ -174,7 +174,8 @@ export async function getDataset(): Promise<Dataset> {
   const version = rows[0].value;
   if (cache && cache.version === version) return cache;
   if (!loading) {
-    loading = loadDataset(version).finally(() => {
+    // a hung query must not block every later request on this server instance
+    loading = withTimeout(loadDataset(version), 20000, "Loading the dataset").finally(() => {
       loading = null;
     });
   }
@@ -182,32 +183,60 @@ export async function getDataset(): Promise<Dataset> {
   return cache;
 }
 
-async function loadDataset(version: string): Promise<Dataset> {
-  const [
-    eventRows, targets, campaigns, daily, people, interactions, registrations, history, checkins,
-    settings, team, tasks, fieldGuide, dataQuality,
-  ] = await Promise.all([
-    sql`select event_name, history_start::text, history_end::text, event_starts_at, event_ends_at from event limit 1`,
-    sql`select * from targets order by effective_at`,
-    sql`select c.*, s.status, s.budget_inr, s.notes,
+/** Named queries for the in-memory dataset (also timed by /api/health?deep=1). */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export const DATASET_QUERIES: [string, () => Promise<any[]>][] = [
+  ["event", () => sql`select event_name, history_start::text, history_end::text, event_starts_at, event_ends_at from event limit 1`],
+  ["targets", () => sql`select * from targets order by effective_at`],
+  ["campaigns", () => sql`select c.*, s.status, s.budget_inr, s.notes,
                (c.planned_start_at at time zone 'Asia/Kolkata')::date::text as planned_start_day,
                (c.planned_end_at at time zone 'Asia/Kolkata')::date::text as planned_end_day
-        from campaigns c left join campaign_settings s using (campaign_id) order by c.campaign_id`,
-    sql`select activity_id, campaign_id, activity_date::text as day, impressions, clicks, reported_reach as reach,
+        from campaigns c left join campaign_settings s using (campaign_id) order by c.campaign_id`],
+  ["daily", () => sql`select activity_id, campaign_id, activity_date::text as day, impressions, clicks, reported_reach as reach,
                landing_page_sessions as sessions, registration_starts as reg_starts, marketing_spend_inr as spend, platform
-        from campaign_daily`,
-    sql`select person_id, person_name, person_type, first_seen_at, first_touch_source, first_campaign_id from people`,
-    sql`select interaction_id, person_id, campaign_id, occurred_at, event_type from lead_interactions`,
-    sql`select registration_id, person_id, campaign_id, registered_at from registrations`,
-    sql`select history_id, registration_id, effective_at, status from registration_history order by effective_at, history_id`,
-    sql`select event_id, person_id, registration_id, campaign_id, occurred_at, result, verification, source from checkins`,
-    sql`select key, value, label, source from settings`,
-    sql`select owner_id, owner_name, role from team order by owner_id`,
-    sql`select id, title, description, campaign_id, owner_id, due_date::text, status, priority, source, rationale,
-               created_at::text, updated_at::text from tasks order by id`,
-    sql`select source_table, field, data_type, meaning from field_guide`,
-    sql`select source_table, issue, rows_affected, detail from data_quality`,
-  ]);
+        from campaign_daily`],
+  ["people", () => sql`select person_id, person_name, person_type, first_seen_at, first_touch_source, first_campaign_id from people`],
+  ["interactions", () => sql`select interaction_id, person_id, campaign_id, occurred_at, event_type from lead_interactions`],
+  ["registrations", () => sql`select registration_id, person_id, campaign_id, registered_at from registrations`],
+  ["history", () => sql`select history_id, registration_id, effective_at, status from registration_history order by effective_at, history_id`],
+  ["checkins", () => sql`select event_id, person_id, registration_id, campaign_id, occurred_at, result, verification, source from checkins`],
+  ["settings", () => sql`select key, value, label, source from settings`],
+  ["team", () => sql`select owner_id, owner_name, role from team order by owner_id`],
+  ["tasks", () => sql`select id, title, description, campaign_id, owner_id, due_date::text, status, priority, source, rationale,
+               created_at::text, updated_at::text from tasks order by id`],
+  ["fieldGuide", () => sql`select source_table, field, data_type, meaning from field_guide`],
+  ["dataQuality", () => sql`select source_table, issue, rows_affected, detail from data_quality`],
+];
+
+export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let t: ReturnType<typeof setTimeout>;
+  return Promise.race([
+    p,
+    new Promise<T>((_, rej) => {
+      t = setTimeout(() => rej(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
+    }),
+  ]).finally(() => clearTimeout(t));
+}
+
+/** Run the dataset queries a few at a time (the Supabase pooler dislikes bursts). */
+async function runQueries(concurrency = 3) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const out: Record<string, any[]> = {};
+  const queue = [...DATASET_QUERIES];
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      for (let q = queue.shift(); q; q = queue.shift()) out[q[0]] = await q[1]();
+    }),
+  );
+  return out;
+}
+
+async function loadDataset(version: string): Promise<Dataset> {
+  const r = await runQueries();
+  const [eventRows, targets, campaigns, daily, people, interactions, registrations, history, checkins, settings, team, tasks, fieldGuide, dataQuality] = [
+    r.event, r.targets, r.campaigns, r.daily, r.people, r.interactions, r.registrations, r.history, r.checkins,
+    r.settings, r.team, r.tasks, r.fieldGuide, r.dataQuality,
+  ];
 
   const e = eventRows[0];
   const event: EventInfo = {

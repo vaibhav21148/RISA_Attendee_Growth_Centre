@@ -1,9 +1,14 @@
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
+import type { NextRequest } from "next/server";
 import { sql } from "@/lib/db";
+import { DATASET_QUERIES, withTimeout } from "@/lib/dataset";
 
 /** Setup diagnostics. Always 200; never returns secret values. */
-export async function GET() {
+export const maxDuration = 60;
+
+export async function GET(req: NextRequest) {
+  const deep = req.nextUrl.searchParams.get("deep") === "1";
   const url = process.env.DATABASE_URL ?? "";
   let host: string | null = null;
   let port: string | null = null;
@@ -37,6 +42,24 @@ export async function GET() {
     db.error = (e as Error).message;
   }
 
+  // ?deep=1: time every dataset query one by one, each with a 15s timeout
+  let queries: unknown = undefined;
+  if (deep && db.connected) {
+    const timings: Record<string, string> = {};
+    const tAll = Date.now();
+    for (const [name, run] of DATASET_QUERIES) {
+      const t0 = Date.now();
+      try {
+        const rows = await withTimeout(run(), 15000, name);
+        timings[name] = `${rows.length} rows in ${Date.now() - t0} ms`;
+      } catch (e) {
+        timings[name] = `FAILED after ${Date.now() - t0} ms: ${(e as Error).message}`;
+        break;
+      }
+    }
+    queries = { total_ms: Date.now() - tAll, timings };
+  }
+
   const dir = path.join(process.cwd(), "data", "raw");
   const files = existsSync(dir) ? readdirSync(dir) : [];
   return Response.json({
@@ -48,6 +71,7 @@ export async function GET() {
       VERCEL_REGION: process.env.VERCEL_REGION ?? null,
     },
     database: db,
+    dataset_queries: queries,
     data_files: { dir_exists: existsSync(dir), count: files.length, schema_sql: existsSync(path.join(process.cwd(), "db", "schema.sql")) },
   });
 }
