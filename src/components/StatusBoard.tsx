@@ -101,11 +101,13 @@ export function StatusBoard({
           label="Pacing"
           value={pacing?.pace_ratio != null ? `${pacing.pace_ratio}×` : "—"}
           sub={
-            pacing?.status === "behind"
+            !pacing
+              ? undefined
+              : pacing.status === "behind"
               ? `Behind: ${pacing.daily_run_rate}/day vs ${pacing.required_daily_rate} needed`
-              : pacing?.status === "n/a"
+              : pacing.status === "n/a"
                 ? "Actuals from here on"
-                : `${pacing?.status === "ahead" ? "Ahead" : "On track"}: ${pacing?.daily_run_rate}/day`
+                : `${pacing.status === "ahead" ? "Ahead" : "On track"}: ${pacing.daily_run_rate}/day`
           }
           tone={pacing?.status === "behind" ? "warn" : pacing?.status === "n/a" ? undefined : "ok"}
         />
