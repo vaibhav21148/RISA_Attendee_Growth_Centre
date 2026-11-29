@@ -3,7 +3,7 @@ import { sql } from "@/lib/db";
 import { getDataset } from "@/lib/dataset";
 import { geminiModel, runCopilot, type ChatMessage } from "@/lib/copilot/agent";
 
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 export async function GET(req: NextRequest) {
   const sessionId = req.nextUrl.searchParams.get("sessionId");

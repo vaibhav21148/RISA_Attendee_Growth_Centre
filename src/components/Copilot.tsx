@@ -95,17 +95,37 @@ export function Copilot({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ message, asOf, sessionId: (sidRef.current ??= sessionId()) }),
       });
-      const j = await r.json();
-      if (!r.ok) {
+      const body = await r.text();
+      let j: Record<string, unknown>;
+      try {
+        j = JSON.parse(body);
+      } catch {
+        j = {
+          error:
+            r.status === 504 || /TIMEOUT/i.test(body)
+              ? "The answer took too long and the server stopped it. Ask a narrower question, or try again."
+              : `Server error ${r.status}.`,
+          detail: body.slice(0, 200),
+        };
+      }
+      if (!r.ok || j.error) {
         setMsgs((m) => [...m, { role: "assistant", content: `${j.error ?? "Request failed."}${j.detail ? `\n\n\`${j.detail}\`` : ""}`, error: true }]);
       } else {
         setMsgs((m) => [
           ...m,
-          { id: j.message_id, role: "assistant", content: j.reply, as_of: j.as_of, trace: j.trace, drafts: j.drafts, draft_status: {} },
+          {
+            id: j.message_id as number,
+            role: "assistant",
+            content: j.reply as string,
+            as_of: j.as_of as string,
+            trace: j.trace as TraceStep[],
+            drafts: j.drafts as Draft[],
+            draft_status: {},
+          },
         ]);
       }
-    } catch {
-      setMsgs((m) => [...m, { role: "assistant", content: "Could not reach the server. Check your connection and resend.", error: true }]);
+    } catch (e) {
+      setMsgs((m) => [...m, { role: "assistant", content: `Could not reach the server (${(e as Error).message}). Check your connection and resend.`, error: true }]);
     } finally {
       setBusy(false);
     }

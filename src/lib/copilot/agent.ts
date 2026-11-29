@@ -3,7 +3,7 @@
  * every number from the live dataset; the model writes the answer.
  * The model is injectable so the loop can be tested without an API key.
  */
-import { GoogleGenAI, FunctionCallingConfigMode, type Content, type Part } from "@google/genai";
+import { GoogleGenAI, FunctionCallingConfigMode, ThinkingLevel, type Content, type Part, type ThinkingConfig } from "@google/genai";
 import type { Dataset } from "../dataset";
 import { systemPrompt } from "./prompt";
 import { runTool, toolDeclarations, type Draft } from "./tools";
@@ -71,19 +71,40 @@ export function geminiModel(apiKey: string, preferred: string): ChatModel {
   const model: ChatModel = {
     name: resolvedModel ?? preferred,
     async generate(contents, system, { allowTools }) {
-      const call = (name: string) =>
-        ai.models.generateContent({
-          model: name,
-          contents,
-          config: {
-            systemInstruction: system,
-            temperature: 0.2,
-            tools: [{ functionDeclarations: toolDeclarations }],
-            toolConfig: {
-              functionCallingConfig: { mode: allowTools ? FunctionCallingConfigMode.AUTO : FunctionCallingConfigMode.NONE },
+      // keep "thinking" short: answers need several round trips and must fit Vercel's time limit
+      const thinkingFor = (name: string): ThinkingConfig | undefined =>
+        /gemini-[3-9]/.test(name)
+          ? { thinkingLevel: ThinkingLevel.LOW }
+          : /gemini-2\.5-flash/.test(name)
+            ? { thinkingBudget: 512 }
+            : undefined;
+      let useThinking = true;
+      const call = async (name: string) => {
+        const request = (thinking: boolean) =>
+          ai.models.generateContent({
+            model: name,
+            contents,
+            config: {
+              systemInstruction: system,
+              temperature: 0.2,
+              tools: [{ functionDeclarations: toolDeclarations }],
+              toolConfig: {
+                functionCallingConfig: { mode: allowTools ? FunctionCallingConfigMode.AUTO : FunctionCallingConfigMode.NONE },
+              },
+              ...(thinking && thinkingFor(name) ? { thinkingConfig: thinkingFor(name) } : {}),
             },
-          },
-        });
+          });
+        try {
+          return await request(useThinking);
+        } catch (e) {
+          // a model that rejects the thinking setting: retry once without it
+          if (useThinking && /thinking/i.test(String((e as Error).message))) {
+            useThinking = false;
+            return await request(false);
+          }
+          throw e;
+        }
+      };
       let res;
       try {
         res = await call(model.name);
@@ -140,8 +161,10 @@ export async function runCopilot(opts: {
   const trace: TraceStep[] = [];
   let reply = "";
 
+  const started = Date.now();
   for (let step = 0; step <= MAX_STEPS; step++) {
-    const allowTools = step < MAX_STEPS;
+    // after ~40s stop calling tools and answer with what has been gathered
+    const allowTools = step < MAX_STEPS && Date.now() - started < 40000;
     const turn = await model.generate(contents, system, { allowTools });
     contents.push(turn.raw);
     if (!turn.calls.length || !allowTools) {
