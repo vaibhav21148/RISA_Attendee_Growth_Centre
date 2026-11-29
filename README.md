@@ -1,36 +1,56 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# CampusFest Growth Center
 
-## Getting Started
+Attendee-growth command center for a Mumbai college fest (RISA Labs Growth APM assignment, Challenge A).
+It has three parts: an analytics dashboard, a campaign and task manager, and an embedded AI growth copilot that answers from the live data.
 
-First, run the development server:
+> Work in progress. The full README (research, assumptions, calculations, prioritisation framework, limitations) comes with the final submission.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+## How it works
+
+```
+RISA dataset (xlsx) ──► data/raw/*.csv ──► Postgres (source tables, unchanged, deduplicated by stable ID)
+                                                │
+                     one metrics engine (src/lib/metrics.ts, rules.ts), "as of" any date
+                       │                                  │
+                 dashboard (/api/metrics)        copilot tools (src/lib/copilot/tools.ts)
+                                                          │
+                                         Gemini function calling (src/lib/copilot/agent.ts)
+                                                          │
+                                   drafts ──► user confirms ──► tasks / campaign changes
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+- **One source of numbers.** The dashboard and the copilot call the same engine, so they always agree. Every write bumps a data version and the engine recomputes on the next request.
+- **As-of date.** Pick any date from 15 Jan to 20 Apr 2025. Only records up to the end of that IST day are used, and the target version in force on that day applies (the launch plan, then the revised plan from 15 Mar).
+- **The copilot never does the arithmetic itself.** It calls tools for figures and a `calculate` tool for maths. It checks the data dictionary before saying something can't be answered. Write actions are only drafts until you confirm them.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+### Metric definitions (from the dataset Read-me)
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Metric | Definition |
+|---|---|
+| Identified people | distinct external people first seen by the date (first-touch campaign) |
+| Registered people | distinct external people with a registration created by the date |
+| Verified attendees | distinct external people with an admitted + verified check-in; includes 125 walk-ins |
+| Show rate | registrants who attended / registrants (1,925 / 2,800 = 68.75%) |
+| Cost per attendee | net spend / verified attendees attributed via registration campaign |
+| Spend | net posted debits less vendor credits, by activity date |
 
-## Learn More
+### Copilot tools
 
-To learn more about Next.js, take a look at the following resources:
+`get_overview`, `get_campaign_performance`, `get_funnel`, `get_trend`, `evaluate_rules` (slide 3 thresholds), `simulate_budget_shift` (slide 1 model: 2x spend = 1.68x sign-ups), `aggregate_records` (flexible counts over raw tables), `calculate`, `get_data_dictionary`, `list_tasks`, `get_recent_changes`, `propose_task`, `propose_task_update`, `propose_campaign_change`.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Setup
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+1. `npm install`
+2. Create a Postgres database. Supabase's free tier works.
+3. Copy `.env.example` to `.env.local`, then fill in `DATABASE_URL` and `GEMINI_API_KEY` (free from Google AI Studio).
+4. `npm run seed` creates the schema and loads the original RISA data. Run it again at any time to reset.
+5. `npm run dev`, then open http://localhost:3000.
 
-## Deploy on Vercel
+## Tests
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+- `npm run check` confirms the engine reproduces numbers computed independently from the original file, for example 2,050 attendees, ₹133.66 per attendee and the per-channel show rates.
+- `npm run test:copilot` runs the copilot pipeline offline with a scripted model: the tools, unanswerable fields, draft → confirm → task saved, and a spend edit flowing through to the metrics. It reseeds afterwards.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Stack
+
+Next.js 16 · Postgres (Supabase) · Gemini via `@google/genai` · Tailwind CSS 4 · Vercel.
