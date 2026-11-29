@@ -1,9 +1,9 @@
 import type { NextRequest } from "next/server";
 import { sql } from "@/lib/db";
 import { getDataset } from "@/lib/dataset";
-import { geminiModel, runCopilot, type ChatMessage } from "@/lib/copilot/agent";
+import { geminiModel, OutOfTimeError, runCopilot, type ChatMessage } from "@/lib/copilot/agent";
 
-export const maxDuration = 120;
+export const maxDuration = 60; // Vercel Hobby limit; the copilot itself stops at 50s
 
 export async function GET(req: NextRequest) {
   const sessionId = req.nextUrl.searchParams.get("sessionId");
@@ -53,6 +53,13 @@ export async function POST(req: NextRequest) {
         console.log(`copilot ok: ${out.model}, ${out.total_ms} ms, model calls ${JSON.stringify(out.model_calls)}`);
         send({ type: "done", ...out, message_id: saved.id });
       } catch (e) {
+        if (e instanceof OutOfTimeError) {
+          send({
+            type: "error",
+            error: "Gemini was too slow to finish this answer within the 50-second limit (it is overloaded right now). Try again in a minute, or ask a narrower question.",
+          });
+          return; // the finally block closes the stream
+        }
         const err = e as { status?: number; message?: string };
         const msg = String(err.message ?? e);
         const status =
