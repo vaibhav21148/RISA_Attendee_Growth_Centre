@@ -53,7 +53,7 @@ export async function POST(req: NextRequest) {
       status === 429
         ? "Gemini free-tier rate limit reached. Wait a minute and retry."
         : status === 404
-          ? `Model '${process.env.GEMINI_MODEL || "gemini-flash-latest"}' was not found. Set GEMINI_MODEL to a model listed in Google AI Studio.`
+          ? `No usable Gemini model was found for this API key. Open /api/health?models=1 to see the models it can use, then set GEMINI_MODEL to one of them.`
           : "The AI service returned an error.";
     console.error("chat error", msg);
     return Response.json({ error: hint, detail: msg.slice(0, 500) }, { status });

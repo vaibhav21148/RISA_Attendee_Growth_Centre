@@ -3,6 +3,8 @@ import path from "node:path";
 import type { NextRequest } from "next/server";
 import { sql } from "@/lib/db";
 import { DATASET_QUERIES, withTimeout } from "@/lib/dataset";
+import { GoogleGenAI } from "@google/genai";
+import { listUsableModels } from "@/lib/copilot/agent";
 
 /** Setup diagnostics. Always 200; never returns secret values. */
 export const maxDuration = 60;
@@ -60,6 +62,18 @@ export async function GET(req: NextRequest) {
     queries = { total_ms: Date.now() - tAll, timings };
   }
 
+  // ?models=1: which Gemini models this API key can use (best first)
+  let gemini: unknown = undefined;
+  if (req.nextUrl.searchParams.get("models") === "1" && process.env.GEMINI_API_KEY) {
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, apiVersion: process.env.GEMINI_API_VERSION || "v1beta" });
+      const usable = await withTimeout(listUsableModels(ai), 15000, "Listing Gemini models");
+      gemini = { usable_models_best_first: usable.slice(0, 15), will_fall_back_to: usable[0] ?? null };
+    } catch (e) {
+      gemini = { error: (e as Error).message.slice(0, 300) };
+    }
+  }
+
   const dir = path.join(process.cwd(), "data", "raw");
   const files = existsSync(dir) ? readdirSync(dir) : [];
   return Response.json({
@@ -72,6 +86,7 @@ export async function GET(req: NextRequest) {
     },
     database: db,
     dataset_queries: queries,
+    gemini,
     data_files: { dir_exists: existsSync(dir), count: files.length, schema_sql: existsSync(path.join(process.cwd(), "db", "schema.sql")) },
   });
 }

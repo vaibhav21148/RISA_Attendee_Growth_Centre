@@ -36,23 +36,67 @@ export interface TraceStep {
 
 const MAX_STEPS = 10;
 
-export function geminiModel(apiKey: string, model: string): ChatModel {
-  const ai = new GoogleGenAI({ apiKey });
-  return {
-    name: model,
+/** Gemini models this key can call with generateContent, best first (newest stable Flash). */
+export async function listUsableModels(ai: GoogleGenAI): Promise<string[]> {
+  const names: string[] = [];
+  for await (const m of await ai.models.list()) {
+    const name = (m.name ?? "").replace(/^models\//, "");
+    if (!m.supportedActions?.includes("generateContent")) continue;
+    if (!/^gemini/.test(name)) continue;
+    if (/image|tts|audio|live|embedding|vision|computer|robotics|native/.test(name)) continue;
+    names.push(name);
+  }
+  const score = (n: string) => {
+    const v = Number((/gemini-(\d+(?:\.\d+)?)/.exec(n) ?? [])[1] ?? 0);
+    return (
+      (n.includes("flash") ? 1000 : 0) +
+      (n.includes("lite") ? -300 : 0) +
+      (/preview|exp/.test(n) ? -100 : 0) +
+      (n.includes("latest") ? -50 : 0) +
+      v * 10
+    );
+  };
+  return names.sort((a, b) => score(b) - score(a));
+}
+
+let resolvedModel: string | null = null; // remembered per server instance
+
+const isNotFound = (e: unknown) => {
+  const err = e as { status?: number; message?: string };
+  return err.status === 404 || /NOT_FOUND|is not found/.test(String(err.message ?? e));
+};
+
+export function geminiModel(apiKey: string, preferred: string): ChatModel {
+  const ai = new GoogleGenAI({ apiKey, apiVersion: process.env.GEMINI_API_VERSION || "v1beta" });
+  const model: ChatModel = {
+    name: resolvedModel ?? preferred,
     async generate(contents, system, { allowTools }) {
-      const res = await ai.models.generateContent({
-        model,
-        contents,
-        config: {
-          systemInstruction: system,
-          temperature: 0.2,
-          tools: [{ functionDeclarations: toolDeclarations }],
-          toolConfig: {
-            functionCallingConfig: { mode: allowTools ? FunctionCallingConfigMode.AUTO : FunctionCallingConfigMode.NONE },
+      const call = (name: string) =>
+        ai.models.generateContent({
+          model: name,
+          contents,
+          config: {
+            systemInstruction: system,
+            temperature: 0.2,
+            tools: [{ functionDeclarations: toolDeclarations }],
+            toolConfig: {
+              functionCallingConfig: { mode: allowTools ? FunctionCallingConfigMode.AUTO : FunctionCallingConfigMode.NONE },
+            },
           },
-        },
-      });
+        });
+      let res;
+      try {
+        res = await call(model.name);
+      } catch (e) {
+        if (!isNotFound(e)) throw e;
+        // configured model unavailable for this key: pick the best one the key can use
+        const options = (await listUsableModels(ai)).filter((n) => n !== model.name);
+        if (!options.length) throw e;
+        resolvedModel = options[0];
+        model.name = options[0];
+        console.warn(`Gemini model '${preferred}' not found; using '${model.name}'`);
+        res = await call(model.name);
+      }
       const raw: Content = res.candidates?.[0]?.content ?? { role: "model", parts: [{ text: res.text ?? "" }] };
       const calls = (res.functionCalls ?? []).map((c) => ({
         id: c.id,
@@ -66,6 +110,7 @@ export function geminiModel(apiKey: string, model: string): ChatModel {
       return { text, calls, raw: { role: "model", parts: raw.parts ?? [] } };
     },
   };
+  return model;
 }
 
 function summarize(result: unknown): { ok: boolean; summary: string } {
