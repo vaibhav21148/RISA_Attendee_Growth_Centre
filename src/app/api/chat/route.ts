@@ -62,14 +62,13 @@ export async function POST(req: NextRequest) {
         }
         const err = e as { status?: number; message?: string };
         const msg = String(err.message ?? e);
-        const status =
-          err.status ?? (/429|RESOURCE_EXHAUSTED/.test(msg) ? 429 : /503|UNAVAILABLE|timed? ?out|timeout|abort/i.test(msg) ? 503 : /404|not found/i.test(msg) ? 404 : 500);
+        const busy = [500, 502, 503, 504].includes(err.status ?? 0) || /UNAVAILABLE|DEADLINE_EXCEEDED|Deadline expired|timed? ?out|timeout|abort|INTERNAL/i.test(msg);
         const hint =
-          status === 429
+          err.status === 429 || /RESOURCE_EXHAUSTED/.test(msg)
             ? "Gemini free-tier rate limit reached. Wait a minute and retry."
-            : status === 503
-              ? "Gemini is overloaded or not responding right now (Google-side, temporary). The copilot already retried and tried other models. Wait a minute and resend."
-              : status === 404
+            : busy
+              ? "Gemini is overloaded or too slow right now (Google-side, temporary). The copilot tried several models. Wait a minute and resend."
+              : err.status === 404 || /NOT_FOUND|not found/i.test(msg)
                 ? "No usable Gemini model was found for this API key. Open /api/health?models=1 to see the models it can use, then set GEMINI_MODEL to one of them."
                 : "The AI service returned an error.";
         console.error("chat error", msg);

@@ -146,6 +146,8 @@ export function Copilot({
           if (!line) continue;
           const ev = JSON.parse(line);
           if (ev.type === "thinking") setProgress((p) => [...p, ev.step === 0 ? `Reading your question (${ev.model})` : `Reviewing results (${ev.model})`]);
+          else if (ev.type === "model_done")
+            setProgress((p) => (p.length ? [...p.slice(0, -1), `${p[p.length - 1]} · ${(ev.ms / 1000).toFixed(1)}s`] : p));
           else if (ev.type === "tool") setProgress((p) => [...p, `Looking up ${TOOL_LABEL[ev.name] ?? ev.name}`]);
           else if (ev.type === "notice") setProgress((p) => [...p, ev.text]);
           else if (ev.type === "error") {

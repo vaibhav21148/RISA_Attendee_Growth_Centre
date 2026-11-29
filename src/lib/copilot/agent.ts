@@ -74,9 +74,10 @@ let usableCache: { names: string[]; at: number } | null = null;
 const isBusy = (e: unknown) => {
   const err = e as { status?: number; message?: string };
   return (
-    err.status === 503 ||
-    err.status === 429 ||
-    /UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED|timed? ?out|timeout|aborted|AbortError/i.test(String(err.message ?? e))
+    [429, 500, 502, 503, 504].includes(err.status ?? 0) ||
+    /UNAVAILABLE|DEADLINE_EXCEEDED|Deadline expired|INTERNAL|high demand|overloaded|RESOURCE_EXHAUSTED|timed? ?out|timeout|aborted|AbortError/i.test(
+      String(err.message ?? e),
+    )
   );
 };
 const isNotFound = (e: unknown) => {
@@ -110,7 +111,11 @@ export function geminiModel(apiKey: string, preferred: string): ChatModel {
 
   // keep "thinking" short: answers need several round trips and must fit the time limit
   const thinkingFor = (name: string): ThinkingConfig | undefined =>
-    /gemini-[3-9]/.test(name) ? { thinkingLevel: ThinkingLevel.LOW } : /gemini-2\.5-flash/.test(name) ? { thinkingBudget: 512 } : undefined;
+    /gemini-[3-9]/.test(name)
+      ? { thinkingLevel: process.env.COPILOT_THINKING === "low" ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL }
+      : /gemini-2\.5-flash/.test(name)
+        ? { thinkingBudget: process.env.COPILOT_THINKING === "low" ? 512 : 0 }
+        : undefined;
   let useThinking = true;
 
   const model: ChatModel = {
@@ -177,6 +182,7 @@ export function geminiModel(apiKey: string, preferred: string): ChatModel {
             .join("");
           return { text, calls, raw: { role: "model", parts: raw.parts ?? [] } };
         } catch (e) {
+          if (e instanceof Error && !e.message.startsWith("[")) e.message = `[${candidate}] ${e.message}`;
           if (!isBusy(e) && !isNotFound(e)) throw e;
           lastErr = e;
           avoidUntil.set(candidate, Date.now() + 5 * 60_000);
